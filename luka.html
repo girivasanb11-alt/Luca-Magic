@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Hand Tracking Particle System</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #050505; font-family: sans-serif; }
+        #video { display: none; }
+        #ui { position: absolute; top: 20px; left: 20px; color: #fff; pointer-events: none; z-index: 10; text-shadow: 1px 1px 2px black;}
+        .highlight { color: #00ffcc; font-weight: bold; }
+    </style>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://unpkg.com/three@0.160.0/build/three.module.js"
+        }
+      }
+    </script>
+</head>
+<body>
+    <div id="ui">
+        <h2>Interactive Particle System</h2>
+        <p>Status: <span id="status" class="highlight">Loading AI Models...</span></p>
+        <p>Current Shape: <span id="shape-name" class="highlight">Heart</span></p>
+        <p>Controls:<br>
+           - 1 Finger: Heart | 2 Fingers: Flower<br>
+           - 3 Fingers: Saturn | 4+ Fingers: Fireworks<br>
+           - Pinch (Thumb & Index) to Expand/Shrink</p>
+    </div>
+    
+    <video id="video" autoplay playsinline></video>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { FilesetResolver, HandLandmarker } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/vision_bundle.mjs';
+
+        // --- 1. THREE.JS SETUP ---
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.z = 40;
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        // --- 2. PARTICLE SYSTEM & TEMPLATES ---
+        const PARTICLE_COUNT = 5000;
+        const geometry = new THREE.BufferGeometry();
+        const currentPositions = new Float32Array(PARTICLE_COUNT * 3);
+        const currentColors = new Float32Array(PARTICLE_COUNT * 3);
+        
+        // Data structure to hold our shapes
+        const templates = {
+            heart: { pos: new Float32Array(PARTICLE_COUNT * 3), col: new Float32Array(PARTICLE_COUNT * 3) },
+            flower: { pos: new Float32Array(PARTICLE_COUNT * 3), col: new Float32Array(PARTICLE_COUNT * 3) },
+            saturn: { pos: new Float32Array(PARTICLE_COUNT * 3), col: new Float32Array(PARTICLE_COUNT * 3) },
+            fireworks: { pos: new Float32Array(PARTICLE_COUNT * 3), col: new Float32Array(PARTICLE_COUNT * 3) }
+        };
+
+        const colorHeart = new THREE.Color(0xff2255);
+        const colorFlower = new THREE.Color(0xffcc00);
+        const colorSaturn = new THREE.Color(0x00ccff);
+        const colorFirework = new THREE.Color(0xffffff);
+
+        for (let i = 0; i < PARTICLE_COUNT; i++) {
+            let ix = i * 3;
+            // HEART
+            let t = Math.PI * 2 * (i / PARTICLE_COUNT);
+            templates.heart.pos[ix] = 16 * Math.pow(Math.sin(t), 3);
+            templates.heart.pos[ix+1] = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+            templates.heart.pos[ix+2] = (Math.random() - 0.5) * 5;
+            colorHeart.toArray(templates.heart.col, ix);
+
+            // FLOWER (Rose Curve)
+            let theta = Math.PI * 2 * (i / PARTICLE_COUNT);
+            let radius = 18 * Math.cos(5 * theta) + (Math.random() * 2);
+            templates.flower.pos[ix] = radius * Math.cos(theta);
+            templates.flower.pos[ix+1] = radius * Math.sin(theta);
+            templates.flower.pos[ix+2] = (Math.random() - 0.5) * 5;
+            colorFlower.toArray(templates.flower.col, ix);
+
+            // SATURN
+            if (i < PARTICLE_COUNT * 0.7) { // 70% sphere
+                let u = Math.random(), v = Math.random();
+                let thetaS = u * 2.0 * Math.PI;
+                let phiS = Math.acos(2.0 * v - 1.0);
+                let rS = 10;
+                templates.saturn.pos[ix] = rS * Math.sin(phiS) * Math.cos(thetaS);
+                templates.saturn.pos[ix+1] = rS * Math.sin(phiS) * Math.sin(thetaS);
+                templates.saturn.pos[ix+2] = rS * Math.cos(phiS);
+            } else { // 30% rings
+                let rRing = 14 + Math.random() * 6;
+                let angle = Math.random() * Math.PI * 2;
+                templates.saturn.pos[ix] = rRing * Math.cos(angle);
+                templates.saturn.pos[ix+1] = (Math.random() - 0.5) * 1.5; // flat ring
+                templates.saturn.pos[ix+2] = rRing * Math.sin(angle);
+            }
+            colorSaturn.toArray(templates.saturn.col, ix);
+
+            // FIREWORKS (Exploding Sphere)
+            let u2 = Math.random(), v2 = Math.random();
+            let rF = 20 * Math.cbrt(Math.random()); // distribute within volume
+            templates.fireworks.pos[ix] = rF * Math.sin(Math.acos(2.0 * v2 - 1.0)) * Math.cos(u2 * 2.0 * Math.PI);
+            templates.fireworks.pos[ix+1] = rF * Math.sin(Math.acos(2.0 * v2 - 1.0)) * Math.sin(u2 * 2.0 * Math.PI);
+            templates.fireworks.pos[ix+2] = rF * Math.cos(Math.acos(2.0 * v2 - 1.0));
+            new THREE.Color().setHSL(Math.random(), 1.0, 0.6).toArray(templates.fireworks.col, ix);
+        }
+
+        // Initialize with heart
+        currentPositions.set(templates.heart.pos);
+        currentColors.set(templates.heart.col);
+
+        geometry.setAttribute('position', new THREE.BufferAttribute(currentPositions, 3));
+        geometry.setAttribute('color', new THREE.BufferAttribute(currentColors, 3));
+
+        const material = new THREE.PointsMaterial({ size: 0.3, vertexColors: true, blending: THREE.AdditiveBlending, depthWrite: false });
+        const particleSystem = new THREE.Points(geometry, material);
+        scene.add(particleSystem);
+
+        // --- 3. MEDIAPIPE HAND TRACKING SETUP ---
+        let handLandmarker = null;
+        let webcamRunning = false;
+        const video = document.getElementById('video');
+        const statusText = document.getElementById('status');
+        const shapeText = document.getElementById('shape-name');
+
+        async function initHandTracking() {
+            const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm");
+            handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                baseOptions: {
+                    modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+                    delegate: "GPU"
+                },
+                runningMode: "VIDEO",
+                numHands: 1
+            });
+            
+            navigator.mediaDevices.getUserMedia({ video: true }).then((stream) => {
+                video.srcObject = stream;
+                video.addEventListener("loadeddata", () => {
+                    webcamRunning = true;
+                    statusText.innerText = "Active - Show your hand!";
+                });
+            });
+        }
+        initHandTracking();
+
+        // --- 4. GESTURE LOGIC ---
+        let currentShape = 'heart';
+        let targetShape = templates.heart;
+        let expansionMultiplier = 1.0;
+
+        function distance(p1, p2) {
+            return Math.sqrt(Math.pow(p1.x - p2.x, 2) + Math.pow(p1.y - p2.y, 2));
+        }
+
+        function analyzeHand(landmarks) {
+            // Calculate pinch distance (Thumb tip: 4, Index tip: 8)
+            const pinchDist = distance(landmarks[4], landmarks[8]);
+            // Map raw pinch distance (approx 0.02 to 0.2) to an expansion multiplier
+            expansionMultiplier = Math.max(0.5, Math.min(3.0, (pinchDist - 0.02) * 15));
+
+            // Count open fingers to switch shapes
+            const tips = [8, 12, 16, 20]; // Index, Middle, Ring, Pinky
+            const pips = [6, 10, 14, 18]; // Middle joints
+            let openFingers = 0;
+            
+            // Simple heuristic: tip is further from wrist (0) than the mid joint
+            for (let i = 0; i < 4; i++) {
+                if (distance(landmarks[tips[i]], landmarks[0]) > distance(landmarks[pips[i]], landmarks[0])) {
+                    openFingers++;
+                }
+            }
+
+            if (openFingers === 1 && currentShape !== 'heart') { currentShape = 'heart'; targetShape = templates.heart; shapeText.innerText = "Heart"; }
+            else if (openFingers === 2 && currentShape !== 'flower') { currentShape = 'flower'; targetShape = templates.flower; shapeText.innerText = "Flower"; }
+            else if (openFingers === 3 && currentShape !== 'saturn') { currentShape = 'saturn'; targetShape = templates.saturn; shapeText.innerText = "Saturn"; }
+            else if (openFingers >= 4 && currentShape !== 'fireworks') { currentShape = 'fireworks'; targetShape = templates.fireworks; shapeText.innerText = "Fireworks"; }
+        }
+
+        // --- 5. ANIMATION LOOP ---
+        let lastVideoTime = -1;
+        
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // AI Inference
+            if (webcamRunning && video.currentTime !== lastVideoTime) {
+                lastVideoTime = video.currentTime;
+                const results = handLandmarker.detectForVideo(video, performance.now());
+                if (results.landmarks.length > 0) {
+                    analyzeHand(results.landmarks[0]);
+                }
+            }
+
+            // Slowly rotate system
+            particleSystem.rotation.y += 0.005;
+            particleSystem.rotation.x += 0.002;
+
+            // Smoothly morph particles (Lerping)
+            const positions = geometry.attributes.position.array;
+            const colors = geometry.attributes.color.array;
+            const targetPos = targetShape.pos;
+            const targetCol = targetShape.col;
+
+            for (let i = 0; i < PARTICLE_COUNT * 3; i++) {
+                // Positional Morphing with gesture expansion
+                positions[i] += ((targetPos[i] * expansionMultiplier) - positions[i]) * 0.05;
+                // Color Morphing
+                colors[i] += (targetCol[i] - colors[i]) * 0.05;
+            }
+
+            geometry.attributes.position.needsUpdate = true;
+            geometry.attributes.color.needsUpdate = true;
+
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        // Handle window resizing
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
